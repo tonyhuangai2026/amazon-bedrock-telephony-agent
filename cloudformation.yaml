@@ -1,0 +1,537 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ECS Fargate + ALB + CloudFront deployment for Nova Sonic Twilio integration.
+  Provides a stable HTTPS/WSS endpoint for Twilio webhooks without requiring a custom domain.
+
+Parameters:
+  TwilioAccountSid:
+    Type: String
+    NoEcho: true
+    Description: Twilio Account SID
+  TwilioApiSid:
+    Type: String
+    NoEcho: true
+    Description: Twilio API Key SID
+  TwilioApiSecret:
+    Type: String
+    NoEcho: true
+    Description: Twilio API Key Secret
+  TwilioFromNumber:
+    Type: String
+    Description: Twilio phone number (E.164 format, e.g. +1234567890)
+  TwilioVerifiedCallerId:
+    Type: String
+    Description: Verified caller ID for outbound calls (E.164 format)
+    Default: ''
+  SipEndpoint:
+    Type: String
+    Description: SIP endpoint for call transfer (optional)
+    Default: ''
+  AwsRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS region for Bedrock API calls
+  ImageTag:
+    Type: String
+    Default: latest
+    Description: Docker image tag to deploy
+  SystemPrompt:
+    Type: String
+    Default: ''
+    Description: System prompt for the AI agent (leave empty to use the built-in default)
+  VoiceId:
+    Type: String
+    Default: tiffany
+    Description: Nova Sonic voice ID (tiffany, matthew, joey, salli, etc.)
+  Temperature:
+    Type: String
+    Default: '0.7'
+    Description: Model temperature (0.0-1.0, lower = more deterministic)
+  TopP:
+    Type: String
+    Default: '0.9'
+    Description: Model top-p sampling (0.0-1.0)
+  MaxTokens:
+    Type: String
+    Default: '1024'
+    Description: Maximum tokens for model response
+  TaskCpu:
+    Type: String
+    Default: '1024'
+    AllowedValues: ['256', '512', '1024', '2048', '4096']
+    Description: Fargate task CPU units
+  TaskMemory:
+    Type: String
+    Default: '2048'
+    AllowedValues: ['512', '1024', '2048', '4096', '8192', '16384']
+    Description: Fargate task memory (MB)
+
+Resources:
+
+  # ===== Networking =====
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: nova-sonic-twilio-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: nova-sonic-twilio-igw
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public subnets (ALB + NAT Gateway)
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: nova-sonic-public-1
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: nova-sonic-public-2
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: nova-sonic-public-rt
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # Private subnets (ECS tasks)
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: nova-sonic-private-1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.4.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: nova-sonic-private-2
+
+  # NAT Gateway (single, cost-optimized)
+  NatEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: nova-sonic-nat
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: nova-sonic-private-rt
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1RouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ===== Security =====
+
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from CloudFront
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP from CloudFront (CloudFront uses dynamic IPs)
+      Tags:
+        - Key: Name
+          Value: nova-sonic-alb-sg
+
+  ECSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow traffic from ALB to ECS tasks
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+          Description: App port from ALB
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS outbound (Bedrock, Twilio API, ECR, Secrets Manager)
+      Tags:
+        - Key: Name
+          Value: nova-sonic-ecs-sg
+
+  # Secrets Manager for Twilio credentials
+  TwilioSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: nova-sonic-twilio/twilio-credentials
+      Description: Twilio API credentials for Nova Sonic integration
+      SecretString: !Sub |
+        {
+          "TWILIO_ACCOUNT_SID": "${TwilioAccountSid}",
+          "TWILIO_API_SID": "${TwilioApiSid}",
+          "TWILIO_API_SECRET": "${TwilioApiSecret}",
+          "TWILIO_FROM_NUMBER": "${TwilioFromNumber}",
+          "TWILIO_VERIFIED_CALLER_ID": "${TwilioVerifiedCallerId}",
+          "SIP_ENDPOINT": "${SipEndpoint}"
+        }
+
+  # ECS Task Execution Role (pull images, read secrets, write logs)
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: nova-sonic-twilio-execution-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsManagerRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref TwilioSecret
+
+  # ECS Task Role (application permissions: Bedrock)
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: nova-sonic-twilio-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BedrockInvoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock:InvokeModelWithBidirectionalStream
+                Resource: '*'
+
+  # ===== Application =====
+
+  ECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: nova-sonic-twilio
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep only last 5 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 5
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/nova-sonic-twilio
+      RetentionInDays: 30
+
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: nova-sonic-twilio-cluster
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: nova-sonic-twilio
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      ContainerDefinitions:
+        - Name: nova-sonic-twilio
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/nova-sonic-twilio:${ImageTag}'
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            - Name: PORT
+              Value: '3000'
+            - Name: AWS_REGION
+              Value: !Ref AwsRegion
+            - Name: SYSTEM_PROMPT
+              Value: !Ref SystemPrompt
+            - Name: VOICE_ID
+              Value: !Ref VoiceId
+            - Name: TEMPERATURE
+              Value: !Ref Temperature
+            - Name: TOP_P
+              Value: !Ref TopP
+            - Name: MAX_TOKENS
+              Value: !Ref MaxTokens
+          Secrets:
+            - Name: TWILIO_ACCOUNT_SID
+              ValueFrom: !Sub '${TwilioSecret}:TWILIO_ACCOUNT_SID::'
+            - Name: TWILIO_API_SID
+              ValueFrom: !Sub '${TwilioSecret}:TWILIO_API_SID::'
+            - Name: TWILIO_API_SECRET
+              ValueFrom: !Sub '${TwilioSecret}:TWILIO_API_SECRET::'
+            - Name: TWILIO_FROM_NUMBER
+              ValueFrom: !Sub '${TwilioSecret}:TWILIO_FROM_NUMBER::'
+            - Name: TWILIO_VERIFIED_CALLER_ID
+              ValueFrom: !Sub '${TwilioSecret}:TWILIO_VERIFIED_CALLER_ID::'
+            - Name: SIP_ENDPOINT
+              ValueFrom: !Sub '${TwilioSecret}:SIP_ENDPOINT::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+          StopTimeout: 120
+
+  # ===== Load Balancer =====
+
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: nova-sonic-twilio-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: '3600'
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: nova-sonic-twilio-tg
+      Port: 3000
+      Protocol: HTTP
+      VpcId: !Ref VPC
+      TargetType: ip
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '300'
+        - Key: stickiness.enabled
+          Value: 'true'
+        - Key: stickiness.type
+          Value: lb_cookie
+        - Key: stickiness.lb_cookie.duration_seconds
+          Value: '86400'
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ===== ECS Service =====
+
+  ECSService:
+    Type: AWS::ECS::Service
+    DependsOn: ALBListener
+    Properties:
+      ServiceName: nova-sonic-twilio-service
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets:
+            - !Ref PrivateSubnet1
+            - !Ref PrivateSubnet2
+          SecurityGroups:
+            - !Ref ECSSecurityGroup
+      LoadBalancers:
+        - ContainerName: nova-sonic-twilio
+          ContainerPort: 3000
+          TargetGroupArn: !Ref TargetGroup
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+      HealthCheckGracePeriodSeconds: 60
+
+  # ===== CloudFront =====
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Nova Sonic Twilio - HTTPS/WSS termination
+        HttpVersion: http2and3
+        Origins:
+          - Id: ALBOrigin
+            DomainName: !GetAtt ALB.DNSName
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: ALBOrigin
+          ViewerProtocolPolicy: https-only
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # CachingDisabled
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # AllViewer
+        PriceClass: PriceClass_100
+
+Outputs:
+  CloudFrontDomain:
+    Description: CloudFront domain name - configure this as Twilio webhook URL
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}'
+
+  ECRRepositoryUri:
+    Description: ECR repository URI for docker push
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/nova-sonic-twilio'
+
+  ALBDnsName:
+    Description: ALB DNS name (internal, used by CloudFront)
+    Value: !GetAtt ALB.DNSName
+
+  ECSClusterName:
+    Description: ECS cluster name
+    Value: !Ref ECSCluster
+
+  ECSServiceName:
+    Description: ECS service name
+    Value: !GetAtt ECSService.Name

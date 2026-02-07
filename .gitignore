@@ -1,0 +1,31 @@
+# IDE files
+.vscode/
+
+# Build output
+out/
+
+# Logs
+logs/
+
+# Node modules (if applicable for TypeScript project)
+node_modules/
+
+# Build artifacts
+dist/
+
+output/*
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# System prompt config (may contain business-specific content)
+system-prompt.md
+
+# OS files
+.DS_Store
+
+# Editor swap files
+*.swp
+*.swo
